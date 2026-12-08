@@ -1,0 +1,8 @@
+{
+  "monitor_wait": 60,
+  "active":   "C:\\Users\\manue\\.lmstudio\\models",
+  "linked": [
+    "E:\\Models\\LMStudio",
+    "F:\\Models\\LMStudio"
+  ]
+}
