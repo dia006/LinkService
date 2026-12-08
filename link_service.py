@@ -234,80 +234,134 @@ def ensure_link(src, dst):
 # Remove stale links
 # ------------------------------------------------------------
 
-def remove_stale_links(active, linked):
+def ensure_real_directory(path):
+    """
+    Ensure path is a real directory, not a junction/symbolic link.
+    Old directory junctions created by previous versions are removed
+    before creating the corresponding physical directory in active.
+    """
+    if os.path.lexists(path):
+        if is_link_or_junction(path):
+            if not remove_link(path):
+                return False
+        elif not os.path.isdir(path):
+            # Never overwrite an ordinary file already present in active.
+            log.warning(
+                "Cannot create directory; a non-directory entry exists: %s",
+                path
+            )
+            return False
+        else:
+            return True
 
-    # Build the set of filenames that should exist
-    expected = set()
+    try:
+        os.makedirs(path, exist_ok=True)
+        log.info("Directory created: %s", path)
+        return True
+    except Exception:
+        log.exception("Cannot create directory: %s", path)
+        return False
 
-    for directory in linked:
 
-        if not os.path.isdir(directory):
-            continue
+def remove_stale_links(active, expected_files):
+    """
+    Remove file links in active that no longer have a corresponding source.
 
+    The scan is recursive, but it never follows directory links. Ordinary
+    directories and ordinary files are preserved. Directory junctions left
+    by an older version are removed because directories are now materialized
+    locally instead of being linked.
+    """
+    def scan_directory(current_dir, relative_dir=""):
         try:
-            with os.scandir(directory) as entries:
+            with os.scandir(current_dir) as entries:
                 for entry in entries:
-                    expected.add(entry.name.lower())
+                    relative_path = os.path.join(relative_dir, entry.name)
+                    normalized_relative = os.path.normcase(
+                        os.path.normpath(relative_path)
+                    )
+
+                    # Do not recurse through links: doing so could scan or
+                    # modify content outside the active directory.
+                    if is_link_or_junction(entry.path):
+                        if entry.is_dir(follow_symlinks=True):
+                            # Directory links are no longer part of the
+                            # desired layout, even if they point to a source.
+                            remove_link(entry.path)
+                        elif normalized_relative not in expected_files:
+                            if remove_link(entry.path):
+                                log.info("Stale file link removed: %s", entry.path)
+                        continue
+
+                    if entry.is_dir(follow_symlinks=False):
+                        scan_directory(entry.path, relative_path)
 
         except Exception:
-            log.exception("Cannot scan directory: %s", directory)
+            log.exception("Cannot scan directory: %s", current_dir)
 
-    # Check existing entries in active directory
-    try:
-        with os.scandir(active) as entries:
+    if os.path.isdir(active):
+        scan_directory(active)
 
-            for entry in entries:
-
-                # Keep entries that still exist in linked directories
-                if entry.name.lower() in expected:
-                    continue
-
-                path = entry.path
-
-                # Remove only links, never ordinary files/directories
-                if not is_link_or_junction(path):
-                    continue
-
-                if remove_link(path):
-                    log.info("Stale link removed: %s", path)
-
-    except Exception:
-        log.exception("Cannot scan active directory: %s", active)
 
 # ------------------------------------------------------------
 # Synchronize one linked directory
 # ------------------------------------------------------------
 
-def sync_directory(linked_root, active):
+def sync_directory(linked_root, active, expected_files=None, relative_dir=""):
+    """
+    Reproduce the source directory structure under active.
+
+    Every source directory becomes a real directory under active. Only files
+    are represented by symbolic links. The relative file paths are collected
+    so stale links can be removed after all configured roots are processed.
+    """
+    if expected_files is None:
+        expected_files = set()
 
     if not os.path.isdir(linked_root):
         log.error("Linked directory does not exist: %s", linked_root)
-        return
+        return expected_files
 
     log.info("Scanning: %s", linked_root)
 
-    os.makedirs(active, exist_ok=True)
+    # Create the matching physical directory in active.
+    destination_dir = os.path.join(active, relative_dir) if relative_dir else active
+    if not ensure_real_directory(destination_dir):
+        return expected_files
 
     try:
-        entries = os.scandir(linked_root)
-
-        with entries:
+        with os.scandir(linked_root) as entries:
             for entry in entries:
-
                 src = entry.path
-                dst = os.path.join(active, entry.name)
-
-                # Directory -> Junction
-                # File -> Symbolic link
+                relative_path = os.path.join(relative_dir, entry.name)
+                dst = os.path.join(active, relative_path)
 
                 try:
-                    ensure_link(src, dst)
+                    if entry.is_dir(follow_symlinks=False):
+                        # Recreate every subdirectory locally, then process
+                        # its contents recursively. No directory junctions.
+                        sync_directory(
+                            src,
+                            active,
+                            expected_files,
+                            relative_path
+                        )
+                    elif entry.is_file(follow_symlinks=True):
+                        # Files alone are linked into the matching directory.
+                        expected_files.add(os.path.normcase(
+                            os.path.normpath(relative_path)
+                        ))
+                        ensure_link(src, dst)
+                    else:
+                        log.debug("Skipping unsupported filesystem entry: %s", src)
 
                 except Exception:
                     log.exception("Error processing: %s", src)
 
     except Exception:
         log.exception("Cannot scan directory: %s", linked_root)
+
+    return expected_files
 
 
 # ------------------------------------------------------------
@@ -324,17 +378,17 @@ def link_all(active, linked):
         log.exception("Cannot create active directory: %s", active)
         return
 
-    # Create missing links
+    # Recreate the directory tree under active and link only its files.
+    # Keep one shared set so stale-link cleanup considers every linked root.
+    expected_files = set()
     for directory in linked:
-
         try:
-            sync_directory(directory, active)
-
+            sync_directory(directory, active, expected_files)
         except Exception:
             log.exception("Error processing directory: %s", directory)
 
-    # Remove links whose original files/directories no longer exist
-    remove_stale_links(active, linked)
+    # Remove obsolete file links, including links in nested directories.
+    remove_stale_links(active, expected_files)
 
     log.info("Synchronization completed")
 
@@ -350,8 +404,8 @@ class LinkService(win32serviceutil.ServiceFramework):
     _svc_display_name_ = "Directory Link Service"
 
     _svc_description_ = (
-        "Creates and maintains directory junctions "
-        "and symbolic links in the active directory."
+        "Recreates linked directory trees in the active directory "
+        "and maintains symbolic links for files."
     )
 
     def __init__(self, args):
