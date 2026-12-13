@@ -55,34 +55,27 @@ log = logging.getLogger("LinkService")
 # ------------------------------------------------------------
 
 def load_config():
-
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
-    if "active" not in cfg or "linked" not in cfg:
-        raise ValueError("Missing active or linked configuration")
+    if "mappings" not in cfg:
+        raise ValueError("Missing mappings configuration")
 
-    active = cfg["active"]
-    linked = cfg["linked"]
-    monitor_wait = cfg["monitor_wait"]
+    mappings = []
+    for mapping in cfg["mappings"]:
+        if "active" not in mapping or "linked" not in mapping:
+            raise ValueError("Each mapping must have 'active' and 'linked' keys")
 
-    if not isinstance(active, str) or not active.strip():
-        raise ValueError("Invalid active directory")
+        active_path = os.path.abspath(os.path.join(BASE_DIR, mapping["active"]))
+        linked_paths = [os.path.abspath(os.path.join(BASE_DIR, p)) for p in mapping["linked"]]
+        
+        mappings.append({
+            "active": active_path,
+            "linked": linked_paths
+        })
 
-    if not isinstance(linked, list) or not linked:
-        raise ValueError("linked must be a non-empty list")
-
-    # Resolve relative paths against config directory
-    active = os.path.abspath(
-        os.path.join(BASE_DIR, active)
-    )
-
-    linked = [
-        os.path.abspath(os.path.join(BASE_DIR, p))
-        for p in linked
-    ]
-
-    return active, linked, monitor_wait
+    monitor_wait = cfg.get("monitor_wait", 60)
+    return mappings, monitor_wait
 
 
 # ------------------------------------------------------------
@@ -414,13 +407,15 @@ class LinkService(win32serviceutil.ServiceFramework):
 
         self.stop_event = threading.Event()
 
-        self.active, self.linked, self.monitor_wait = load_config()
+        self.mappings, self.monitor_wait = load_config()
 
         log.info("Service initialized")
-        log.info("Active directory: %s", self.active)
-
-        for directory in self.linked:
-            log.info("Linked directory: %s", directory)
+        for mapping in self.mappings:
+            log.info(
+                "Mapping initialized: active=%s, linked=%s",
+                mapping['active'],
+                mapping['linked']
+            )
 
     # --------------------------------------------------------
     # Service start
@@ -443,12 +438,13 @@ class LinkService(win32serviceutil.ServiceFramework):
             while not self.stop_event.is_set():
 
                 try:
-                    link_all(self.active, self.linked)
+                    for mapping in self.mappings:
+                        link_all(mapping['active'], mapping['linked'])
 
                 except Exception:
                     log.exception("Synchronization error")
 
-                # Wait 60 seconds or until stop is requested
+                # Wait for the specified time or until stop is requested
                 self.stop_event.wait(self.monitor_wait)
 
         except Exception:
